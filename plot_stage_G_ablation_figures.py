@@ -21,19 +21,22 @@ def read_csv(path: Path) -> List[dict]:
         return list(csv.DictReader(f))
 
 
-def fnum(value: object) -> float:
+def fnum(value: object, field: str) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
-        return 0.0
+        raise ValueError(f"Missing or invalid numeric value for {field}: {value!r}") from None
 
 
 def plot_bar(rows: List[dict], order: List[str], labels: List[str], title: str, output: Path) -> None:
     import matplotlib.pyplot as plt
 
     by_name = {row["ablation_name"]: row for row in rows if row.get("method") == "HGCR-PPO"}
-    values = [fnum(by_name.get(name, {}).get("Cmax_mean_across_seeds")) for name in order]
-    errors = [fnum(by_name.get(name, {}).get("Cmax_std_across_seeds")) for name in order]
+    missing = [name for name in order if name not in by_name]
+    if missing:
+        raise ValueError(f"Cannot plot incomplete ablation summary; missing variants: {missing}")
+    values = [fnum(by_name[name].get("Cmax_mean_across_seeds"), "Cmax_mean_across_seeds") for name in order]
+    errors = [fnum(by_name[name].get("Cmax_std_across_seeds"), "Cmax_std_across_seeds") for name in order]
     fig, ax = plt.subplots(figsize=(7.0, 4.2))
     ax.bar(labels, values, yerr=errors, color="#4C78A8", edgecolor="#2D3A4A", linewidth=0.8, capsize=3)
     ax.set_ylabel("Mean Cmax across seeds")
@@ -90,7 +93,7 @@ def main() -> None:
                 "without_lookahead_rule",
                 "without_mlp_ranker_rule",
             ],
-            ["full", "w/o arrival-order", "w/o GreedyECT", "w/o Lookahead", "w/o MLP-Ranker"],
+            ["full", "w/o Arrival-order rule", "w/o GreedyECT rule", "w/o Lookahead rule", "w/o MLP-Ranker rule"],
             "Action library ablation",
             planned[1],
         )

@@ -55,11 +55,11 @@ def build_command(args, job: AblationJob, seed: int) -> List[str]:
         sys.executable,
         "run_hgcr_dynamic_ppo.py",
         "--size",
-        "small",
+        args.size,
         "--arrival_intensity",
-        "medium",
+        args.arrival_intensity,
         "--carryover_ratio",
-        "medium",
+        args.carryover_ratio,
         "--top_k",
         str(args.top_k),
         "--episodes",
@@ -109,6 +109,9 @@ def main() -> None:
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--smoke_test", action="store_true")
     parser.add_argument("--output_dir", default=str(OUTPUT_DIR))
+    parser.add_argument("--size", choices=["small", "medium", "large"], default="small")
+    parser.add_argument("--arrival_intensity", choices=["low", "medium", "high"], default="medium")
+    parser.add_argument("--carryover_ratio", choices=["low", "medium", "high"], default="medium")
     parser.add_argument("--episodes", type=int, default=5000)
     parser.add_argument("--reward_beta", type=float, default=5.0)
     parser.add_argument("--top_k", type=int, default=5)
@@ -119,6 +122,11 @@ def main() -> None:
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--ranker_ckpt", default="checkpoints/stage_C/mlp_ranker/small_topk5_soft_ce/best.pt")
     args = parser.parse_args()
+
+    if args.episodes <= 0 or args.top_k <= 0 or args.eval_interval <= 0:
+        parser.error("--episodes, --top_k, and --eval_interval must be positive.")
+    if not args.seeds:
+        parser.error("--seeds must contain at least one integer seed.")
 
     jobs = selected_jobs(args.only)
     commands = [build_command(args, job, seed) for job in jobs for seed in args.seeds]

@@ -4,6 +4,13 @@
 
 本次仅补齐 Stage G 消融实验的脚本支持和远端运行说明，不运行正式训练、不运行大规模评估、不生成正式实验结果。
 
+## 现有脚本审计
+
+1. `run_hgcr_dynamic_ppo.py` 已支持三种奖励组成，并通过动作 mask 支持移除内部规则；`--no_fifo_outputs` 会移除外部到达顺序基线及其指标列。
+2. `evaluate_stage_G_dynamic_baselines.py` 默认外部方法集合不含到达顺序基线，并会从 manifest 恢复动作 mask。
+3. `summarize_stage_G_paper_results.py` 与 `plot_stage_G_paper_figures.py` 面向旧版通用 Stage G 资产，仍保留历史口径，不作为本次消融的汇总和绘图入口。
+4. 本次消融统一使用 `summarize_stage_G_ablation_results.py` 与 `plot_stage_G_ablation_figures.py`，避免改动旧版论文资产流程。
+
 ## 脚本变更
 
 1. `run_hgcr_dynamic_ppo.py`
@@ -18,16 +25,19 @@
 3. `run_stage_G_ablation_batch.py`
    - 新增远端批处理入口，支持 reward component ablation 与 action library ablation。
    - 默认输出到 `data/results/stage_G/ablation/`。
+   - `size` 仅允许 `small / medium / large`，不接受 `unknown`；主配置默认使用 `small`。
    - 支持 `--dry_run` 仅打印命令。
 
 4. `summarize_stage_G_ablation_results.py`
    - 新增消融结果汇总脚本。
    - 只读取已有远端结果，不生成实验结果。
    - 导出 no-FIFO、no-unknown 清洗 CSV，可复制到 `paper_zh/data_used/`。
+   - 写文件前检查 24 个主配置 run 的 seed 完整性、重复项、配置一致性和数值字段，避免把缺失值当作零。
 
 5. `plot_stage_G_ablation_figures.py`
    - 新增消融图候选生成脚本。
    - 仅在汇总 CSV 已存在时出图。
+   - 若消融变体缺失或数值无效则停止，不绘制虚假的零值柱。
 
 6. `paper_zh/notes/remote_ablation_run_commands.md`
    - 新增远端运行命令说明。
