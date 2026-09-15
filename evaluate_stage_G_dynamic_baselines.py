@@ -37,6 +37,9 @@ OUTPUT_DIR = Path("data/results/stage_G/paper_results")
 DEFAULT_METHODS = ["Random", "SPT", "LPT", "GreedyECT", "Lookahead", "MinLoad", "MLP-Ranker", "HGCR-PPO"]
 DETAIL_FIELDS = [
     "scenario_run_id",
+    "ablation_family",
+    "ablation_name",
+    "disabled_actions",
     "size",
     "arrival_intensity",
     "carryover_ratio",
@@ -55,6 +58,9 @@ DETAIL_FIELDS = [
     "valid_schedule",
 ]
 SUMMARY_FIELDS = [
+    "ablation_family",
+    "ablation_name",
+    "disabled_actions",
     "size",
     "arrival_intensity",
     "carryover_ratio",
@@ -74,6 +80,9 @@ SUMMARY_FIELDS = [
 ]
 TRACE_FIELDS = [
     "scenario_run_id",
+    "ablation_family",
+    "ablation_name",
+    "disabled_actions",
     "size",
     "arrival_intensity",
     "carryover_ratio",
@@ -240,8 +249,17 @@ def rollout_hgcr(scenario: dict, model, ranker_model, manifest: dict, device: st
     return env, time.perf_counter() - start
 
 
+def ablation_identity(run_manifest: dict) -> dict:
+    """Return stable ablation metadata without changing policy configuration."""
+    return {
+        "ablation_family": run_manifest.get("ablation_family", ""),
+        "ablation_name": run_manifest.get("ablation_name", ""),
+        "disabled_actions": "; ".join(run_manifest.get("disabled_actions") or []),
+    }
+
+
 def scenario_case_id(run_manifest: dict, scenario: dict) -> str:
-    return f"{run_manifest['size']}-{run_manifest['arrival_intensity']}-{run_manifest['carryover_ratio']}-seed{run_manifest['seed']}-inst{scenario['scenario_id']}"
+    return f"{scenario['size']}-{scenario['arrival_intensity']}-{scenario['carryover_ratio']}-seed{run_manifest['seed']}-inst{scenario['scenario_id']}"
 
 
 def detail_row(run_manifest: dict, scenario: dict, method: str, env, runtime: float, case_label: str) -> dict:
@@ -250,9 +268,10 @@ def detail_row(run_manifest: dict, scenario: dict, method: str, env, runtime: fl
     case_id = scenario_case_id(run_manifest, scenario)
     return {
         "scenario_run_id": run_manifest["run_id"],
-        "size": run_manifest["size"],
-        "arrival_intensity": run_manifest["arrival_intensity"],
-        "carryover_ratio": run_manifest["carryover_ratio"],
+        **ablation_identity(run_manifest),
+        "size": scenario["size"],
+        "arrival_intensity": scenario["arrival_intensity"],
+        "carryover_ratio": scenario["carryover_ratio"],
         "reward_beta": run_manifest["reward_beta"],
         "seed": run_manifest["seed"],
         "instance_id": scenario["scenario_id"],
@@ -277,9 +296,10 @@ def schedule_trace_rows(run_manifest: dict, scenario: dict, method: str, env, ca
         rows.append(
             {
                 "scenario_run_id": run_manifest["run_id"],
-                "size": run_manifest["size"],
-                "arrival_intensity": run_manifest["arrival_intensity"],
-                "carryover_ratio": run_manifest["carryover_ratio"],
+                **ablation_identity(run_manifest),
+                "size": scenario["size"],
+                "arrival_intensity": scenario["arrival_intensity"],
+                "carryover_ratio": scenario["carryover_ratio"],
                 "reward_beta": run_manifest["reward_beta"],
                 "seed": run_manifest["seed"],
                 "instance_id": scenario["scenario_id"],
@@ -303,13 +323,26 @@ def schedule_trace_rows(run_manifest: dict, scenario: dict, method: str, env, ca
 def summarize(rows: Sequence[dict]) -> List[dict]:
     groups: Dict[tuple, List[dict]] = {}
     for row in rows:
-        key = (row["size"], row["arrival_intensity"], row["carryover_ratio"], row["reward_beta"], row["seed"], row["method"])
+        key = (
+            row["ablation_family"],
+            row["ablation_name"],
+            row["disabled_actions"],
+            row["size"],
+            row["arrival_intensity"],
+            row["carryover_ratio"],
+            row["reward_beta"],
+            row["seed"],
+            row["method"],
+        )
         groups.setdefault(key, []).append(row)
     out = []
-    for (size, arrival, carryover, beta, seed, method), vals in sorted(groups.items()):
+    for (family, name, disabled, size, arrival, carryover, beta, seed, method), vals in sorted(groups.items()):
         cmax = [float(row["Cmax"]) for row in vals]
         out.append(
             {
+                "ablation_family": family,
+                "ablation_name": name,
+                "disabled_actions": disabled,
                 "size": size,
                 "arrival_intensity": arrival,
                 "carryover_ratio": carryover,
@@ -363,17 +396,32 @@ def run(args) -> Path | None:
     detail_rows: List[dict] = []
     trace_rows: List[dict] = []
     case_labels: Dict[str, str] = {}
+    evaluated_runs: List[dict] = []
     for run_dir, manifest in selected:
         from dynamic_rolling_scenarios import generate_dynamic_scenarios
 
         scenario_count = min(int(manifest.get("args", {}).get("eval_scenarios", 50)), args.max_instances or 10**9)
+        arrival_intensity = args.override_arrival_intensity or manifest["arrival_intensity"]
+        carryover_ratio = args.override_carryover_ratio or manifest["carryover_ratio"]
+        evaluated_runs.append(
+            {
+                "source_run_id": manifest["run_id"],
+                "size": manifest["size"],
+                "seed": manifest["seed"],
+                "arrival_intensity": arrival_intensity,
+                "carryover_ratio": carryover_ratio,
+                "ablation_family": manifest.get("ablation_family", ""),
+                "ablation_name": manifest.get("ablation_name", ""),
+                "disabled_actions": manifest.get("disabled_actions") or [],
+            }
+        )
         scenarios = generate_dynamic_scenarios(
             manifest["size"],
             "test",
             scenario_count,
             int(manifest["seed"]) + 999,
-            manifest["arrival_intensity"],
-            manifest["carryover_ratio"],
+            arrival_intensity,
+            carryover_ratio,
             processing_time_noise=float(manifest.get("args", {}).get("processing_time_noise", 0.0)),
             machine_initial_load=str(manifest.get("args", {}).get("machine_initial_load", "low")),
         )
@@ -404,7 +452,16 @@ def run(args) -> Path | None:
     if args.save_schedule_trace:
         write_csv(trace_path, trace_rows, TRACE_FIELDS)
     (out_dir / f"manifest__{eval_id}.json").write_text(
-        json.dumps({"run_id": eval_id, "stage": "G", "args": vars(args), "source_runs": [m["run_id"] for _, m in selected]}, indent=2),
+        json.dumps(
+            {
+                "run_id": eval_id,
+                "stage": "G",
+                "args": vars(args),
+                "source_runs": [m["run_id"] for _, m in selected],
+                "evaluated_runs": evaluated_runs,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     print(f"Saved baseline evaluation to {out_dir}")
@@ -419,6 +476,18 @@ def main() -> None:
     parser.add_argument("--ranker_ckpt", default="checkpoints/stage_C/mlp_ranker/small_topk5_soft_ce/best.pt")
     parser.add_argument("--max_runs", type=int, default=None)
     parser.add_argument("--max_instances", type=int, default=None)
+    parser.add_argument(
+        "--override_arrival_intensity",
+        choices=["low", "medium", "high"],
+        default=None,
+        help="Override arrival intensity for evaluation scenarios only.",
+    )
+    parser.add_argument(
+        "--override_carryover_ratio",
+        choices=["low", "medium", "high"],
+        default=None,
+        help="Override carryover ratio for evaluation scenarios only.",
+    )
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--no_write", action="store_true")
     parser.add_argument("--smoke_test", action="store_true")
