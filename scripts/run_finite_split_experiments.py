@@ -163,17 +163,86 @@ def run_suite(args: argparse.Namespace) -> None:
     e4_cap_rows: List[Dict] = []
     e4_action_rows: List[Dict] = []
 
-    trained_models: Dict[tuple, torch.nn.Module] = {}
+    train_size = "medium" if "medium" in sizes else sizes[0]
+    ensure_fixed_dataset(sizes, ["train", "val", "test"])
+
     test_grids: Dict[str, List[dict]] = {}
+    for size in sizes:
+        test_grids[size] = _build_eval_grid(size, "test", max_base=max_test_base, base_seed=600000)
+
+    train_base = load_fixed_instances(train_size, "train")
+    val_scenarios = _build_eval_grid(train_size, "val", max_base=max_val_base, base_seed=300000)
+    print(
+        f"\n[Unified Training on {train_size}] train_base={len(train_base)}, val_scenarios={len(val_scenarios)} | "
+        f"Evaluating across sizes={sizes}",
+        flush=True,
+    )
+
+    ours_flags = EnvFlags()
+    batch_only_flags = EnvFlags(allow_split_control=False)
+
+    ours_models: Dict[int, torch.nn.Module] = {}
+    bo_models: Dict[int, torch.nn.Module] = {}
+    ddqn_models: Dict[int, torch.nn.Module] = {}
+
+    for seed in seeds:
+        cfg = PPOConfig(
+            episodes=episodes,
+            eval_every=eval_every,
+            min_episodes=min_episodes,
+            seed=seed,
+            hidden_dim=args.hidden_dim,
+            log_prefix=f"{train_size} FiniteSplit-PPO",
+        )
+        model_ours, hist_ours = train_finite_split_ppo(
+            train_base,
+            val_scenarios,
+            ours_flags,
+            cfg,
+            checkpoint_path=ckpt_root / f"ours_ppo_{train_size}_seed{seed}.pt",
+        )
+        ours_models[seed] = model_ours
+        for h in hist_ours:
+            e2_curve_rows.append({"size": train_size, "seed": seed, "method": "FiniteSplit-PPO", **h})
+
+        if "E1" in args.experiments:
+            cfg_bo = PPOConfig(
+                episodes=episodes,
+                eval_every=eval_every,
+                min_episodes=min_episodes,
+                seed=seed,
+                hidden_dim=args.hidden_dim,
+                log_prefix=f"{train_size} BatchOnly-PPO",
+            )
+            model_bo, _ = train_finite_split_ppo(
+                train_base,
+                val_scenarios,
+                batch_only_flags,
+                cfg_bo,
+                checkpoint_path=ckpt_root / f"batchonly_ppo_{train_size}_seed{seed}.pt",
+            )
+            bo_models[seed] = model_bo
+
+            q_net, _ = train_ddqn_selector(
+                train_base,
+                val_scenarios,
+                ours_flags,
+                episodes=ddqn_episodes,
+                hidden_dim=args.hidden_dim,
+                eval_every=eval_every,
+                min_episodes=min(ddqn_episodes, 400),
+                seed=seed,
+                checkpoint_path=ckpt_root / f"ddqn_{train_size}_seed{seed}.pt",
+                log_prefix=f"{train_size} DQN-Selector",
+            )
+            ddqn_models[seed] = q_net
+
+    ours_train_size_seed_means: List[float] = []
+    bo_train_size_seed_means: List[float] = []
 
     for size in sizes:
-        ensure_fixed_dataset([size], ["train", "val", "test"])
-        train_base = load_fixed_instances(size, "train")
-        val_scenarios = _build_eval_grid(size, "val", max_base=max_val_base, base_seed=300000)
-        test_scenarios = _build_eval_grid(size, "test", max_base=max_test_base, base_seed=600000)
-        test_grids[size] = test_scenarios
-
-        print(f"\n[Size={size}] train_base={len(train_base)}, val_scenarios={len(val_scenarios)}, test_scenarios={len(test_scenarios)}")
+        test_scenarios = test_grids[size]
+        print(f"\n[Evaluating on {size}] test_scenarios={len(test_scenarios)}", flush=True)
 
         # 1. Deterministic baselines (Tier 1, Tier 2 InvP, Tier 3 WF heuristics)
         if "E1" in args.experiments:
@@ -199,10 +268,7 @@ def run_suite(args: argparse.Namespace) -> None:
                         }
                     )
 
-        # 2. Train Ours (FiniteSplit-PPO), BatchOnly-PPO, and DQN-Selector across seeds
-        ours_flags = EnvFlags()
-        batch_only_flags = EnvFlags(allow_split_control=False)
-
+        # 2. Evaluate unified trained models on this size
         ours_seed_cmax: List[List[float]] = []
         ours_seed_rt: List[float] = []
         ours_seed_step_ms: List[float] = []
@@ -221,27 +287,7 @@ def run_suite(args: argparse.Namespace) -> None:
         ddqn_seed_valid: List[float] = []
 
         for seed in seeds:
-            cfg = PPOConfig(
-                episodes=episodes,
-                eval_every=eval_every,
-                min_episodes=min_episodes,
-                seed=seed,
-                hidden_dim=args.hidden_dim,
-                log_prefix=f"{size} FiniteSplit-PPO",
-            )
-            model_ours, hist_ours = train_finite_split_ppo(
-                train_base,
-                val_scenarios,
-                ours_flags,
-                cfg,
-                checkpoint_path=ckpt_root / f"ours_ppo_{size}_seed{seed}.pt",
-            )
-            trained_models[(size, seed)] = model_ours
-
-            for h in hist_ours:
-                e2_curve_rows.append({"size": size, "seed": seed, "method": "FiniteSplit-PPO", **h})
-
-            eval_ours = evaluate_ppo_model(model_ours, test_scenarios, ours_flags, device)
+            eval_ours = evaluate_ppo_model(ours_models[seed], test_scenarios, ours_flags, device)
             ours_seed_cmax.append(eval_ours["cmax_list"])
             ours_seed_rt.append(eval_ours["runtime_ms_mean"])
             ours_seed_step_ms.append(eval_ours["step_ms_mean"])
@@ -249,8 +295,9 @@ def run_suite(args: argparse.Namespace) -> None:
             ours_seed_split_ratio.append(eval_ours["split_task_ratio_mean"])
             ours_seed_avg_split.append(eval_ours["avg_split_count_mean"])
             print(f"  -> [TEST {size} | FiniteSplit-PPO | seed={seed}] Cmax={eval_ours['cmax_mean']:.2f}", flush=True)
+            if size == train_size:
+                ours_train_size_seed_means.append(eval_ours["cmax_mean"])
 
-            # E4 action interpretability rows
             if "E4" in args.experiments:
                 for regime, counts in eval_ours["congestion_actions"].items():
                     total_r = max(1, sum(counts.values()))
@@ -267,48 +314,30 @@ def run_suite(args: argparse.Namespace) -> None:
                         )
 
             if "E1" in args.experiments:
-                # BatchOnly-PPO (Tier 2: adapted from prior batch-only PPO)
-                cfg_bo = PPOConfig(
-                    episodes=episodes,
-                    eval_every=eval_every,
-                    min_episodes=min_episodes,
-                    seed=seed,
-                    hidden_dim=args.hidden_dim,
-                    log_prefix=f"{size} BatchOnly-PPO",
-                )
-                model_bo, _ = train_finite_split_ppo(
-                    train_base,
-                    val_scenarios,
-                    batch_only_flags,
-                    cfg_bo,
-                    checkpoint_path=ckpt_root / f"batchonly_ppo_{size}_seed{seed}.pt",
-                )
-                eval_bo = evaluate_ppo_model(model_bo, test_scenarios, batch_only_flags, device)
+                eval_bo = evaluate_ppo_model(bo_models[seed], test_scenarios, batch_only_flags, device)
                 batch_only_seed_cmax.append(eval_bo["cmax_list"])
                 batch_only_seed_rt.append(eval_bo["runtime_ms_mean"])
                 batch_only_seed_step_ms.append(eval_bo["step_ms_mean"])
                 batch_only_seed_valid.append(eval_bo["valid_rate"])
-                print(f"  -> [TEST {size} | BatchOnly-PPO | seed={seed}] Cmax={eval_bo['cmax_mean']:.2f}", flush=True)
+                if size == train_size:
+                    bo_train_size_seed_means.append(eval_bo["cmax_mean"])
 
-                # DQN-Selector (Tier 2: adapted DDQN baseline)
-                q_net, _ = train_ddqn_selector(
-                    train_base,
-                    val_scenarios,
-                    ours_flags,
-                    episodes=ddqn_episodes,
-                    hidden_dim=args.hidden_dim,
-                    eval_every=eval_every,
-                    min_episodes=min(ddqn_episodes, 400),
-                    seed=seed,
-                    checkpoint_path=ckpt_root / f"ddqn_{size}_seed{seed}.pt",
-                    log_prefix=f"{size} DQN-Selector",
-                )
-                eval_dqn = evaluate_ddqn_model(q_net, test_scenarios, ours_flags, device)
+                eval_dqn = evaluate_ddqn_model(ddqn_models[seed], test_scenarios, ours_flags, device)
                 ddqn_seed_cmax.append(eval_dqn["cmax_list"])
                 ddqn_seed_rt.append(eval_dqn["runtime_ms_mean"])
                 ddqn_seed_step_ms.append(eval_dqn["step_ms_mean"])
                 ddqn_seed_valid.append(eval_dqn["valid_rate"])
-                print(f"  -> [TEST {size} | DQN-Selector | seed={seed}] Cmax={eval_dqn['cmax_mean']:.2f}", flush=True)
+
+        if "E2" in args.experiments:
+            e2_gen_rows.append(
+                {
+                    "train_size": train_size,
+                    "test_size": size,
+                    "zero_shot_cmax_mean": float(mean(mean(v) for v in ours_seed_cmax)),
+                    "valid_rate": float(mean(ours_seed_valid)),
+                    "step_ms_mean": float(mean(ours_seed_step_ms)),
+                }
+            )
 
         if "E1" in args.experiments:
             for idx, sc in enumerate(test_scenarios):
@@ -355,56 +384,20 @@ def run_suite(args: argparse.Namespace) -> None:
                     }
                 )
 
-        # 3. E3 Ablation Study (reuses E1 Full & w/o Split-Control to avoid redundant training)
-        if "E3" in args.experiments and size == sizes[0]:
-            print(f"\n[E3 Ablation on {size}]", flush=True)
-            reused_map = {
-                "Full (FiniteSplit-PPO)": [float(mean(vals)) for vals in ours_seed_cmax] if ours_seed_cmax else None,
-                "w/o Frontier-Work Control": [float(mean(vals)) for vals in batch_only_seed_cmax] if batch_only_seed_cmax else None,
-            }
-            ablation_specs = [
-                ("Full (FiniteSplit-PPO)", EnvFlags()),
-                ("w/o Water-Filling (InvP)", EnvFlags(use_water_filling=False)),
-                ("w/o Frontier-Work Control", EnvFlags(allow_split_control=False)),
-                ("w/o Scale-Invariant State", EnvFlags(use_scale_invariant_state=False)),
-                ("w/o Dense Reward", EnvFlags(use_dense_reward=False)),
-            ]
-            for ab_name, ab_flags in ablation_specs:
-                if reused_map.get(ab_name) is not None:
-                    ab_seed_means = reused_map[ab_name]
-                    print(f"  [E3 {ab_name}] reused from E1 -> Cmax={mean(ab_seed_means):.2f}", flush=True)
-                else:
-                    ab_seed_means = []
-                    for seed in seeds:
-                        cfg_ab = PPOConfig(
-                            episodes=episodes,
-                            eval_every=eval_every,
-                            min_episodes=min_episodes,
-                            seed=seed,
-                            hidden_dim=args.hidden_dim,
-                            log_prefix=f"E3 {ab_name}",
-                        )
-                        m_ab, _ = train_finite_split_ppo(train_base, val_scenarios, ab_flags, cfg_ab)
-                        ev_ab = evaluate_ppo_model(m_ab, test_scenarios, ab_flags, device)
-                        ab_seed_means.append(ev_ab["cmax_mean"])
-                e3_ablation_rows.append(
-                    {
-                        "size": size,
-                        "variant": ab_name,
-                        "cmax_mean": float(mean(ab_seed_means)),
-                        "cmax_seed_std": float(stdev(ab_seed_means)) if len(ab_seed_means) > 1 else 0.0,
-                        "num_seeds": len(seeds),
-                    }
-                )
-
         # 4. E4 Finite Split Cap Sensitivity (m_cap = 1, 2, 3, 4, None)
         if "E4" in args.experiments:
             for cap_label, cap_val in [("1_NoSplit", 1), ("2", 2), ("3", 3), ("4", 4), ("Unlimited", None)]:
                 for arr_lvl in LEVELS:
                     sub_sc = [sc for sc in test_scenarios if sc["arrival_intensity"] == arr_lvl]
-                    # Evaluate FiniteSplit-PPO (seed 0) and LPT_WF_max under this split cap
                     cap_flags = EnvFlags(global_split_cap=cap_val)
-                    ev_ppo_cap = evaluate_ppo_model(trained_models[(size, seeds[0])], sub_sc, cap_flags, device)
+                    seed_ppo_means = [
+                        evaluate_ppo_model(ours_models[s], sub_sc, cap_flags, device)["cmax_mean"]
+                        for s in seeds
+                    ]
+                    seed_split_means = [
+                        evaluate_ppo_model(ours_models[s], sub_sc, cap_flags, device)["avg_split_count_mean"]
+                        for s in seeds
+                    ]
                     lpt_vals = [
                         run_deterministic_baseline(
                             sc["instance"],
@@ -419,25 +412,52 @@ def run_suite(args: argparse.Namespace) -> None:
                             "size": size,
                             "arrival_intensity": arr_lvl,
                             "split_cap": cap_label,
-                            "ppo_cmax_mean": ev_ppo_cap["cmax_mean"],
+                            "ppo_cmax_mean": float(mean(seed_ppo_means)),
                             "lpt_wf_cmax_mean": float(mean(lpt_vals)),
-                            "ppo_avg_split_count": ev_ppo_cap["avg_split_count_mean"],
+                            "ppo_avg_split_count": float(mean(seed_split_means)),
                         }
                     )
 
-    # 5. E2 Zero-shot cross-scale generalization (if multiple sizes trained)
-    if "E2" in args.experiments and len(sizes) >= 2:
-        src_size = "medium" if "medium" in sizes else sizes[0]
-        src_model = trained_models[(src_size, seeds[0])]
-        for tgt_size in sizes:
-            ev_zs = evaluate_ppo_model(src_model, test_grids[tgt_size], EnvFlags(), device)
-            e2_gen_rows.append(
+    # 3. E3 Ablation Study on train_size (reusing E1 Full & w/o Frontier-Work Control)
+    if "E3" in args.experiments:
+        print(f"\n[E3 Ablation on {train_size}]", flush=True)
+        ab_test_scenarios = test_grids[train_size]
+        reused_map = {
+            "Full (FiniteSplit-PPO)": ours_train_size_seed_means if ours_train_size_seed_means else None,
+            "w/o Frontier-Work Control": bo_train_size_seed_means if bo_train_size_seed_means else None,
+        }
+        ablation_specs = [
+            ("Full (FiniteSplit-PPO)", EnvFlags()),
+            ("w/o Water-Filling (InvP)", EnvFlags(use_water_filling=False)),
+            ("w/o Frontier-Work Control", EnvFlags(allow_split_control=False)),
+            ("w/o Scale-Invariant State", EnvFlags(use_scale_invariant_state=False)),
+            ("w/o Dense Reward", EnvFlags(use_dense_reward=False)),
+        ]
+        for ab_name, ab_flags in ablation_specs:
+            if reused_map.get(ab_name) is not None:
+                ab_seed_means = reused_map[ab_name]
+                print(f"  [E3 {ab_name}] reused from E1 -> Cmax={mean(ab_seed_means):.2f}", flush=True)
+            else:
+                ab_seed_means = []
+                for seed in seeds:
+                    cfg_ab = PPOConfig(
+                        episodes=episodes,
+                        eval_every=eval_every,
+                        min_episodes=min_episodes,
+                        seed=seed,
+                        hidden_dim=args.hidden_dim,
+                        log_prefix=f"E3 {ab_name}",
+                    )
+                    m_ab, _ = train_finite_split_ppo(train_base, val_scenarios, ab_flags, cfg_ab)
+                    ev_ab = evaluate_ppo_model(m_ab, ab_test_scenarios, ab_flags, device)
+                    ab_seed_means.append(ev_ab["cmax_mean"])
+            e3_ablation_rows.append(
                 {
-                    "train_size": src_size,
-                    "test_size": tgt_size,
-                    "zero_shot_cmax_mean": ev_zs["cmax_mean"],
-                    "valid_rate": ev_zs["valid_rate"],
-                    "step_ms_mean": ev_zs["step_ms_mean"],
+                    "size": train_size,
+                    "variant": ab_name,
+                    "cmax_mean": float(mean(ab_seed_means)),
+                    "cmax_seed_std": float(stdev(ab_seed_means)) if len(ab_seed_means) > 1 else 0.0,
+                    "num_seeds": len(seeds),
                 }
             )
 

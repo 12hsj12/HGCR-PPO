@@ -89,7 +89,7 @@ class PPOConfig:
     hidden_dim: int = 128
     lr: float = 3e-4
     gamma: float = 1.0
-    gae_lambda: float = 0.95
+    gae_lambda: float = 0.995
     clip_eps: float = 0.2
     update_epochs: int = 6
     batch_size: int = 64
