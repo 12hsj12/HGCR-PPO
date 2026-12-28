@@ -85,23 +85,25 @@ class EnvFlags:
 
 @dataclass
 class PPOConfig:
-    episodes: int = 1200
+    episodes: int = 1800
     hidden_dim: int = 128
     lr: float = 3e-4
-    gamma: float = 0.99
+    gamma: float = 1.0
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     update_epochs: int = 6
     batch_size: int = 64
     rollout_steps: int = 512
-    ent_coef_start: float = 0.02
-    ent_coef_end: float = 0.002
+    ent_coef_start: float = 0.03
+    ent_coef_end: float = 0.004
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     eval_every: int = 50
-    patience: int = 6
+    patience: int = 12
+    min_episodes: int = 600
     seed: int = 0
     domain_randomization: bool = True
+    log_prefix: str = ""
 
 
 def _make_env(instance, machine_init: Optional[Dict[str, float]], flags: EnvFlags) -> NonAnticipativeFiniteSplitEnv:
@@ -201,6 +203,7 @@ def train_finite_split_ppo(
     best_state = copy.deepcopy(model.state_dict())
     no_improve_evals = 0
     history: List[Dict] = []
+    t_start = time.perf_counter()
 
     buf_s: List[np.ndarray] = []
     buf_m: List[np.ndarray] = []
@@ -337,7 +340,16 @@ def train_finite_split_ppo(
                     "best_val_cmax": float(best_val_cmax),
                 }
             )
-            if no_improve_evals >= cfg.patience and ep >= cfg.eval_every * 4:
+            if cfg.log_prefix:
+                elapsed = time.perf_counter() - t_start
+                print(
+                    f"  [{cfg.log_prefix} | seed={cfg.seed}] ep {ep:4d}/{cfg.episodes} | "
+                    f"val_Cmax={val_cmax:.2f} (best={best_val_cmax:.2f}) | {elapsed:.1f}s",
+                    flush=True,
+                )
+            if no_improve_evals >= cfg.patience and ep >= cfg.min_episodes:
+                if cfg.log_prefix:
+                    print(f"  [{cfg.log_prefix} | seed={cfg.seed}] early stop at ep {ep}.", flush=True)
                 break
 
     model.load_state_dict(best_state)
@@ -394,12 +406,14 @@ def train_ddqn_selector(
     episodes: int = 800,
     hidden_dim: int = 128,
     lr: float = 5e-4,
-    gamma: float = 0.99,
+    gamma: float = 1.0,
     batch_size: int = 64,
     eval_every: int = 50,
-    patience: int = 6,
+    patience: int = 10,
+    min_episodes: int = 400,
     seed: int = 0,
     checkpoint_path: Optional[Path] = None,
+    log_prefix: str = "",
 ) -> Tuple[MaskedQNetwork, List[Dict]]:
     """Train Double DQN baseline (adapted from Liu et al. 2022 IJPR / Yuan et al. 2025 COR)."""
     random.seed(seed)
@@ -419,6 +433,7 @@ def train_ddqn_selector(
     no_improve = 0
     history: List[Dict] = []
     total_steps = 0
+    t_start = time.perf_counter()
 
     for ep in range(1, episodes + 1):
         base = rng.choice(train_base_instances)
@@ -485,7 +500,14 @@ def train_ddqn_selector(
             else:
                 no_improve += 1
             history.append({"episode": ep, "val_cmax_mean": float(val_cmax), "best_val_cmax": float(best_val_cmax)})
-            if no_improve >= patience and ep >= eval_every * 4:
+            if log_prefix:
+                elapsed = time.perf_counter() - t_start
+                print(
+                    f"  [{log_prefix} | seed={seed}] ep {ep:4d}/{episodes} | "
+                    f"val_Cmax={val_cmax:.2f} (best={best_val_cmax:.2f}) | {elapsed:.1f}s",
+                    flush=True,
+                )
+            if no_improve >= patience and ep >= min_episodes:
                 break
 
     q_net.load_state_dict(best_state)

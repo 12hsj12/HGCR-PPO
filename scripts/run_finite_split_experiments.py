@@ -14,6 +14,7 @@ import argparse
 import csv
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 from statistics import mean, stdev
 from typing import Dict, List, Sequence
@@ -129,27 +130,31 @@ def run_suite(args: argparse.Namespace) -> None:
     seeds = list(args.seeds)
     device = torch.device("cpu")
 
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.smoke:
         sizes = ["small"]
         seeds = [0]
         episodes = 16
         ddqn_episodes = 16
         eval_every = 8
+        min_episodes = 16
         max_val_base = 4
         max_test_base = 5
-        out_root = RESULTS_ROOT / "smoke"
-        ckpt_root = CKPT_ROOT / "smoke"
+        run_tag = args.run_tag or f"smoke_{stamp}"
     else:
         episodes = int(args.episodes)
         ddqn_episodes = int(args.ddqn_episodes)
         eval_every = int(args.eval_every)
+        min_episodes = min(episodes, max(600, eval_every * 6))
         max_val_base = None
         max_test_base = None
-        out_root = RESULTS_ROOT
-        ckpt_root = CKPT_ROOT
+        run_tag = args.run_tag or f"{'_'.join(sizes)}_{stamp}"
 
+    out_root = RESULTS_ROOT / "runs" / run_tag
+    ckpt_root = CKPT_ROOT / "runs" / run_tag
     out_root.mkdir(parents=True, exist_ok=True)
     ckpt_root.mkdir(parents=True, exist_ok=True)
+    print(f"Run tag: {run_tag}\nOutput dir: {out_root}\nCheckpoint dir: {ckpt_root}", flush=True)
 
     e1_raw_rows: List[Dict] = []
     e2_curve_rows: List[Dict] = []
@@ -216,7 +221,14 @@ def run_suite(args: argparse.Namespace) -> None:
         ddqn_seed_valid: List[float] = []
 
         for seed in seeds:
-            cfg = PPOConfig(episodes=episodes, eval_every=eval_every, seed=seed, hidden_dim=args.hidden_dim)
+            cfg = PPOConfig(
+                episodes=episodes,
+                eval_every=eval_every,
+                min_episodes=min_episodes,
+                seed=seed,
+                hidden_dim=args.hidden_dim,
+                log_prefix=f"{size} FiniteSplit-PPO",
+            )
             model_ours, hist_ours = train_finite_split_ppo(
                 train_base,
                 val_scenarios,
@@ -236,6 +248,7 @@ def run_suite(args: argparse.Namespace) -> None:
             ours_seed_valid.append(eval_ours["valid_rate"])
             ours_seed_split_ratio.append(eval_ours["split_task_ratio_mean"])
             ours_seed_avg_split.append(eval_ours["avg_split_count_mean"])
+            print(f"  -> [TEST {size} | FiniteSplit-PPO | seed={seed}] Cmax={eval_ours['cmax_mean']:.2f}", flush=True)
 
             # E4 action interpretability rows
             if "E4" in args.experiments:
@@ -255,11 +268,19 @@ def run_suite(args: argparse.Namespace) -> None:
 
             if "E1" in args.experiments:
                 # BatchOnly-PPO (Tier 2: adapted from prior batch-only PPO)
+                cfg_bo = PPOConfig(
+                    episodes=episodes,
+                    eval_every=eval_every,
+                    min_episodes=min_episodes,
+                    seed=seed,
+                    hidden_dim=args.hidden_dim,
+                    log_prefix=f"{size} BatchOnly-PPO",
+                )
                 model_bo, _ = train_finite_split_ppo(
                     train_base,
                     val_scenarios,
                     batch_only_flags,
-                    cfg,
+                    cfg_bo,
                     checkpoint_path=ckpt_root / f"batchonly_ppo_{size}_seed{seed}.pt",
                 )
                 eval_bo = evaluate_ppo_model(model_bo, test_scenarios, batch_only_flags, device)
@@ -267,6 +288,7 @@ def run_suite(args: argparse.Namespace) -> None:
                 batch_only_seed_rt.append(eval_bo["runtime_ms_mean"])
                 batch_only_seed_step_ms.append(eval_bo["step_ms_mean"])
                 batch_only_seed_valid.append(eval_bo["valid_rate"])
+                print(f"  -> [TEST {size} | BatchOnly-PPO | seed={seed}] Cmax={eval_bo['cmax_mean']:.2f}", flush=True)
 
                 # DQN-Selector (Tier 2: adapted DDQN baseline)
                 q_net, _ = train_ddqn_selector(
@@ -276,14 +298,17 @@ def run_suite(args: argparse.Namespace) -> None:
                     episodes=ddqn_episodes,
                     hidden_dim=args.hidden_dim,
                     eval_every=eval_every,
+                    min_episodes=min(ddqn_episodes, 400),
                     seed=seed,
                     checkpoint_path=ckpt_root / f"ddqn_{size}_seed{seed}.pt",
+                    log_prefix=f"{size} DQN-Selector",
                 )
                 eval_dqn = evaluate_ddqn_model(q_net, test_scenarios, ours_flags, device)
                 ddqn_seed_cmax.append(eval_dqn["cmax_list"])
                 ddqn_seed_rt.append(eval_dqn["runtime_ms_mean"])
                 ddqn_seed_step_ms.append(eval_dqn["step_ms_mean"])
                 ddqn_seed_valid.append(eval_dqn["valid_rate"])
+                print(f"  -> [TEST {size} | DQN-Selector | seed={seed}] Cmax={eval_dqn['cmax_mean']:.2f}", flush=True)
 
         if "E1" in args.experiments:
             for idx, sc in enumerate(test_scenarios):
@@ -330,8 +355,13 @@ def run_suite(args: argparse.Namespace) -> None:
                     }
                 )
 
-        # 3. E3 Ablation Study (run on first size or specified ablation size)
+        # 3. E3 Ablation Study (reuses E1 Full & w/o Split-Control to avoid redundant training)
         if "E3" in args.experiments and size == sizes[0]:
+            print(f"\n[E3 Ablation on {size}]", flush=True)
+            reused_map = {
+                "Full (FiniteSplit-PPO)": [float(mean(vals)) for vals in ours_seed_cmax] if ours_seed_cmax else None,
+                "w/o Split-Control": [float(mean(vals)) for vals in batch_only_seed_cmax] if batch_only_seed_cmax else None,
+            }
             ablation_specs = [
                 ("Full (FiniteSplit-PPO)", EnvFlags()),
                 ("w/o Water-Filling (InvP)", EnvFlags(use_water_filling=False)),
@@ -341,12 +371,23 @@ def run_suite(args: argparse.Namespace) -> None:
                 ("w/o Action Masking", EnvFlags(use_action_mask=False)),
             ]
             for ab_name, ab_flags in ablation_specs:
-                ab_seed_means: List[float] = []
-                for seed in seeds:
-                    cfg = PPOConfig(episodes=episodes, eval_every=eval_every, seed=seed, hidden_dim=args.hidden_dim)
-                    m_ab, _ = train_finite_split_ppo(train_base, val_scenarios, ab_flags, cfg)
-                    ev_ab = evaluate_ppo_model(m_ab, test_scenarios, ab_flags, device)
-                    ab_seed_means.append(ev_ab["cmax_mean"])
+                if reused_map.get(ab_name) is not None:
+                    ab_seed_means = reused_map[ab_name]
+                    print(f"  [E3 {ab_name}] reused from E1 -> Cmax={mean(ab_seed_means):.2f}", flush=True)
+                else:
+                    ab_seed_means = []
+                    for seed in seeds:
+                        cfg_ab = PPOConfig(
+                            episodes=episodes,
+                            eval_every=eval_every,
+                            min_episodes=min_episodes,
+                            seed=seed,
+                            hidden_dim=args.hidden_dim,
+                            log_prefix=f"E3 {ab_name}",
+                        )
+                        m_ab, _ = train_finite_split_ppo(train_base, val_scenarios, ab_flags, cfg_ab)
+                        ev_ab = evaluate_ppo_model(m_ab, test_scenarios, ab_flags, device)
+                        ab_seed_means.append(ev_ab["cmax_mean"])
                 e3_ablation_rows.append(
                     {
                         "size": size,
@@ -471,11 +512,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run reconstructed Finite-Split PPO experiments (Ch. 4 & 5).")
     parser.add_argument("--sizes", nargs="+", choices=["small", "medium", "large"], default=["small", "medium", "large"])
     parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
-    parser.add_argument("--episodes", type=int, default=1200)
+    parser.add_argument("--episodes", type=int, default=1800)
     parser.add_argument("--ddqn_episodes", type=int, default=800)
     parser.add_argument("--eval_every", type=int, default=50)
     parser.add_argument("--hidden_dim", type=int, default=128)
     parser.add_argument("--experiments", nargs="+", choices=["E1", "E2", "E3", "E4"], default=["E1", "E2", "E3", "E4"])
+    parser.add_argument("--run-tag", type=str, default="", help="Optional isolated subfolder name under runs/.")
     parser.add_argument("--smoke", action="store_true", help="Fast local smoke test (no heavy training).")
     return parser.parse_args()
 
