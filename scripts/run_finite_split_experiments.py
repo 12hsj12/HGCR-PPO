@@ -363,14 +363,13 @@ def run_suite(args: argparse.Namespace) -> None:
                 "w/o Split-Control": [float(mean(vals)) for vals in batch_only_seed_cmax] if batch_only_seed_cmax else None,
             }
             ablation_specs = [
-                ("Full (FiniteSplit-PPO)", EnvFlags()),
-                ("w/o Water-Filling (InvP)", EnvFlags(use_water_filling=False)),
-                ("w/o Split-Control", EnvFlags(allow_split_control=False)),
-                ("w/o Scale-Invariant State", EnvFlags(use_scale_invariant_state=False)),
-                ("w/o Dense Reward", EnvFlags(use_dense_reward=False)),
-                ("w/o Action Masking", EnvFlags(use_action_mask=False)),
+                ("Full (FiniteSplit-PPO)", EnvFlags(), True),
+                ("w/o Water-Filling (InvP)", EnvFlags(use_water_filling=False), True),
+                ("w/o Split-Control", EnvFlags(allow_split_control=False), True),
+                ("w/o Rollout-Baseline", EnvFlags(), False),
+                ("w/o Scale-Invariant State", EnvFlags(use_scale_invariant_state=False), True),
             ]
-            for ab_name, ab_flags in ablation_specs:
+            for ab_name, ab_flags, ab_use_baseline in ablation_specs:
                 if reused_map.get(ab_name) is not None:
                     ab_seed_means = reused_map[ab_name]
                     print(f"  [E3 {ab_name}] reused from E1 -> Cmax={mean(ab_seed_means):.2f}", flush=True)
@@ -383,6 +382,7 @@ def run_suite(args: argparse.Namespace) -> None:
                             min_episodes=min_episodes,
                             seed=seed,
                             hidden_dim=args.hidden_dim,
+                            use_rollout_baseline=ab_use_baseline,
                             log_prefix=f"E3 {ab_name}",
                         )
                         m_ab, _ = train_finite_split_ppo(train_base, val_scenarios, ab_flags, cfg_ab)

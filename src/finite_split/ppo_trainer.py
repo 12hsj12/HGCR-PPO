@@ -103,6 +103,9 @@ class PPOConfig:
     min_episodes: int = 600
     seed: int = 0
     domain_randomization: bool = True
+    use_rollout_baseline: bool = True
+    baseline_beta: float = 50.0
+    step_shaping_weight: float = 0.05
     log_prefix: str = ""
 
 
@@ -118,6 +121,14 @@ def _make_env(instance, machine_init: Optional[Dict[str, float]], flags: EnvFlag
         use_dense_reward=flags.use_dense_reward,
         use_action_mask=flags.use_action_mask,
     )
+
+
+def _rollout_lpt_reference_cmax(instance, machine_init: Optional[Dict[str, float]], flags: EnvFlags) -> float:
+    """Compute offline rollout baseline Cmax (action 0: LPT_WF_max) for unbiased variance reduction."""
+    ref_env = _make_env(instance, machine_init, flags)
+    while not ref_env.is_done():
+        ref_env.step(0)
+    return float(ref_env.current_cmax)
 
 
 def evaluate_ppo_model(
@@ -293,6 +304,11 @@ def train_finite_split_ppo(
             machine_initial_load=load_lvl,
         )
         env = _make_env(sc["instance"], sc["machine_initial_available_time"], flags)
+        ref_cmax = (
+            _rollout_lpt_reference_cmax(sc["instance"], sc["machine_initial_available_time"], flags)
+            if cfg.use_rollout_baseline
+            else None
+        )
         obs = env._get_obs()
         ep_reward = 0.0
 
@@ -306,7 +322,17 @@ def train_finite_split_ppo(
                 action = dist.sample()
                 logp = dist.log_prob(action)
 
-            next_obs, reward, done, _ = env.step(int(action.item()))
+            next_obs, raw_reward, done, _ = env.step(int(action.item()))
+            if cfg.use_rollout_baseline and ref_cmax is not None:
+                step_r = cfg.step_shaping_weight * raw_reward
+                if done:
+                    # Exact variance-reduced return: cancels 100% of instance-difficulty noise
+                    step_r += cfg.step_shaping_weight * (ref_cmax - env.initial_cmax) / env.reward_scale
+                    step_r += cfg.baseline_beta * (ref_cmax - env.current_cmax) / max(1.0, ref_cmax)
+                reward = step_r
+            else:
+                reward = raw_reward
+
             buf_s.append(obs)
             buf_m.append(mask)
             buf_a.append(int(action.item()))

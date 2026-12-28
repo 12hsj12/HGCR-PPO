@@ -13,12 +13,12 @@ from src.instances.instance_generator import generate_instance
 
 
 ACTION_NAMES: List[str] = [
-    "LPT_WF_max",      # A0: Longest processing time + exact WF up to m_j
-    "MinLoad_WF_max",  # A1: Min candidate load + exact WF up to m_j
-    "Narrow_WF_max",   # A2: Narrowest eligibility first + exact WF up to m_j
-    "LPT_WF_cap2",     # A3: LPT + capped 2-line WF
-    "MinLoad_WF_eff",  # A4: MinLoad + efficiency-guarded WF (work <= 1.20 * min_p)
-    "MinLoad_NoSplit", # A5: MinLoad + single machine (no split)
+    "LPT_WF_max",     # A0: Longest processing time + exact WF up to m_j
+    "MinLoad_WF_max", # A1: Min candidate load + exact WF up to m_j
+    "Narrow_WF_max",  # A2: Narrowest eligibility first + exact WF up to m_j
+    "LPT_WF_cap2",    # A3: LPT + capped 2-line WF
+    "LPT_WF_eff",     # A4: LPT + efficiency-guarded WF (work <= 1.20 * min_p)
+    "LPT_NoSplit",    # A5: LPT + single machine (no split)
 ]
 
 # Batch-only subset (for BatchOnly-PPO baseline / ablation w/o Split-Control)
@@ -205,8 +205,8 @@ class NonAnticipativeFiniteSplitEnv:
             1: (minload_job, *self.plan_job(minload_job, "wf_max")),
             2: (narrow_job, *self.plan_job(narrow_job, "wf_max")),
             3: (lpt_job, *self.plan_job(lpt_job, "wf_cap2")),
-            4: (minload_job, *self.plan_job(minload_job, "wf_eff")),
-            5: (minload_job, *self.plan_job(minload_job, "nosplit")),
+            4: (lpt_job, *self.plan_job(lpt_job, "wf_eff")),
+            5: (lpt_job, *self.plan_job(lpt_job, "nosplit")),
         }
         self._cached_plan_step = key
         self._cached_plans = plans
@@ -226,10 +226,10 @@ class NonAnticipativeFiniteSplitEnv:
 
         plans = self._compute_all_action_plans()
         lpt_job = plans[0][0]
-        minload_job = plans[1][0]
-        if self._effective_max_split(lpt_job) <= 2:
+        lpt_cap = self._effective_max_split(lpt_job)
+        if lpt_cap <= 2:
             mask[3] = False
-        if self._effective_max_split(minload_job) <= 1:
+        if lpt_cap <= 1:
             mask[4] = False
             mask[5] = False
         return mask
