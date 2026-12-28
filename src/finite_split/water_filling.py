@@ -105,6 +105,58 @@ def solve_limited_water_filling(
     return float(best_c), best_ratios
 
 
+def solve_frontier_work_water_filling(
+    avail_times: Dict[str, float],
+    proc_times: Dict[str, float],
+    candidate_machines: Sequence[str],
+    max_split: int,
+    current_cmax: float,
+    work_lambda: float = 0.0,
+    frontier_aware: bool = False,
+    alpha_c: float = 0.20,
+    max_pool: int = 7,
+) -> Tuple[float, Dict[str, float]]:
+    """Frontier- and work-aware finite-cardinality water-filling solver.
+
+    Selects subset S (1 <= |S| <= max_split) and exact water-filling ratios w*(S)
+    minimizing:
+      - if frontier_aware: max(current_cmax, C_j*(S)) + alpha_c * C_j*(S) + work_lambda * Work(S)
+      - else:              C_j*(S) + work_lambda * Work(S)
+    where Work(S) = sum_{k in S} p_{jk} * w_{jk}*(S).
+    """
+    if not candidate_machines:
+        raise ValueError("candidate_machines must be non-empty.")
+
+    max_k = max(1, min(int(max_split), len(candidate_machines)))
+    if len(candidate_machines) > max_pool:
+        pool = sorted(candidate_machines, key=lambda m: (avail_times[m] + proc_times[m], proc_times[m], m))[:max_pool]
+    else:
+        pool = list(candidate_machines)
+
+    best_score = float("inf")
+    best_c = float("inf")
+    best_ratios: Optional[Dict[str, float]] = None
+
+    for k in range(1, min(max_k, len(pool)) + 1):
+        for comb in itertools.combinations(pool, k):
+            c_val, ratios = exact_water_filling(avail_times, proc_times, comb)
+            work = sum(proc_times[m] * w for m, w in ratios.items())
+            if frontier_aware:
+                score = max(float(current_cmax), c_val) + alpha_c * c_val + work_lambda * work
+            else:
+                score = c_val + work_lambda * work
+            if score < best_score - 1e-9 or (abs(score - best_score) <= 1e-9 and c_val < best_c - 1e-9):
+                best_score = score
+                best_c = c_val
+                best_ratios = ratios
+
+    if best_ratios is None:
+        m = min(candidate_machines, key=lambda m_id: (avail_times[m_id] + proc_times[m_id], m_id))
+        return float(avail_times[m] + proc_times[m]), {m: 1.0}
+
+    return float(best_c), best_ratios
+
+
 def legacy_inv_p_split(
     avail_times: Dict[str, float],
     proc_times: Dict[str, float],

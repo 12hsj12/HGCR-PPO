@@ -103,7 +103,7 @@ class PPOConfig:
     min_episodes: int = 600
     seed: int = 0
     domain_randomization: bool = True
-    use_rollout_baseline: bool = True
+    use_rollout_baseline: bool = False
     baseline_beta: float = 50.0
     step_shaping_weight: float = 0.05
     log_prefix: str = ""

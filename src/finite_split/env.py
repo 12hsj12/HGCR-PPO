@@ -8,21 +8,25 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from src.core import JobSchedule, SchedulingInstance, SubTask
-from src.finite_split.water_filling import legacy_inv_p_split, solve_limited_water_filling
+from src.finite_split.water_filling import (
+    legacy_inv_p_split,
+    solve_frontier_work_water_filling,
+    solve_limited_water_filling,
+)
 from src.instances.instance_generator import generate_instance
 
 
 ACTION_NAMES: List[str] = [
-    "LPT_WF_max",     # A0: Longest processing time + exact WF up to m_j
-    "MinLoad_WF_max", # A1: Min candidate load + exact WF up to m_j
-    "Narrow_WF_max",  # A2: Narrowest eligibility first + exact WF up to m_j
-    "LPT_WF_cap2",    # A3: LPT + capped 2-line WF
-    "LPT_WF_eff",     # A4: LPT + efficiency-guarded WF (work <= 1.20 * min_p)
-    "LPT_NoSplit",    # A5: LPT + single machine (no split)
+    "LPT_WF_lam0",         # A0: LPT + myopic WF (lambda=0)
+    "LPT_WorkWF_025",      # A1: LPT + work-penalized WF (lambda=0.25)
+    "LPT_FrontWF_050",     # A2: LPT + frontier-work WF (lambda=0.50)
+    "LPT_FrontWF_100",     # A3: LPT + frontier-work WF (lambda=1.00)
+    "MinLoad_FrontWF_050", # A4: MinLoad + frontier-work WF (lambda=0.50)
+    "Narrow_FrontWF_050",  # A5: Narrowest eligibility + frontier-work WF (lambda=0.50)
 ]
 
-# Batch-only subset (for BatchOnly-PPO baseline / ablation w/o Split-Control)
-BATCH_ONLY_ACTION_IDS: List[int] = [0, 1, 2]
+# Batch-only subset (for BatchOnly-PPO baseline / ablation w/o Frontier-Work Control)
+BATCH_ONLY_ACTION_IDS: List[int] = [0, 4, 5]
 
 
 class NonAnticipativeFiniteSplitEnv:
@@ -154,6 +158,18 @@ class NonAnticipativeFiniteSplitEnv:
             return solve_limited_water_filling(avail, pt, job.candidate_machines, min(cap, 2))
         if split_mode == "wf_eff":
             return solve_limited_water_filling(avail, pt, job.candidate_machines, cap, eff_cap=self.eff_cap)
+        if split_mode == "work_wf_025":
+            return solve_frontier_work_water_filling(
+                avail, pt, job.candidate_machines, cap, self.current_cmax, work_lambda=0.25, frontier_aware=False
+            )
+        if split_mode == "front_wf_050":
+            return solve_frontier_work_water_filling(
+                avail, pt, job.candidate_machines, cap, self.current_cmax, work_lambda=0.50, frontier_aware=True
+            )
+        if split_mode == "front_wf_100":
+            return solve_frontier_work_water_filling(
+                avail, pt, job.candidate_machines, cap, self.current_cmax, work_lambda=1.00, frontier_aware=True
+            )
         raise ValueError(f"Unknown split_mode: {split_mode!r}")
 
     def _select_job_by_rule(self, rule: str, released: Sequence[str]) -> str:
@@ -200,14 +216,25 @@ class NonAnticipativeFiniteSplitEnv:
         minload_job = self._select_job_by_rule("MinLoad", released)
         narrow_job = self._select_job_by_rule("Narrow", released)
 
-        plans: Dict[int, Tuple[str, float, Dict[str, float]]] = {
-            0: (lpt_job, *self.plan_job(lpt_job, "wf_max")),
-            1: (minload_job, *self.plan_job(minload_job, "wf_max")),
-            2: (narrow_job, *self.plan_job(narrow_job, "wf_max")),
-            3: (lpt_job, *self.plan_job(lpt_job, "wf_cap2")),
-            4: (lpt_job, *self.plan_job(lpt_job, "wf_eff")),
-            5: (lpt_job, *self.plan_job(lpt_job, "nosplit")),
-        }
+        if self.allow_split_control:
+            plans: Dict[int, Tuple[str, float, Dict[str, float]]] = {
+                0: (lpt_job, *self.plan_job(lpt_job, "wf_max")),
+                1: (lpt_job, *self.plan_job(lpt_job, "work_wf_025")),
+                2: (lpt_job, *self.plan_job(lpt_job, "front_wf_050")),
+                3: (lpt_job, *self.plan_job(lpt_job, "front_wf_100")),
+                4: (minload_job, *self.plan_job(minload_job, "front_wf_050")),
+                5: (narrow_job, *self.plan_job(narrow_job, "front_wf_050")),
+            }
+        else:
+            # BatchOnly-PPO mode: 3 batch rules with fixed myopic WF(max)
+            plans = {
+                0: (lpt_job, *self.plan_job(lpt_job, "wf_max")),
+                1: (lpt_job, *self.plan_job(lpt_job, "wf_max")),
+                2: (lpt_job, *self.plan_job(lpt_job, "wf_max")),
+                3: (lpt_job, *self.plan_job(lpt_job, "wf_max")),
+                4: (minload_job, *self.plan_job(minload_job, "wf_max")),
+                5: (narrow_job, *self.plan_job(narrow_job, "wf_max")),
+            }
         self._cached_plan_step = key
         self._cached_plans = plans
         return plans
@@ -218,7 +245,8 @@ class NonAnticipativeFiniteSplitEnv:
 
         mask = np.ones(self.action_dim, dtype=bool)
         if not self.allow_split_control:
-            mask[3:] = False
+            mask[:] = False
+            mask[BATCH_ONLY_ACTION_IDS] = True
             return mask
 
         if not self.use_action_mask:
@@ -226,12 +254,10 @@ class NonAnticipativeFiniteSplitEnv:
 
         plans = self._compute_all_action_plans()
         lpt_job = plans[0][0]
-        lpt_cap = self._effective_max_split(lpt_job)
-        if lpt_cap <= 2:
+        if self._effective_max_split(lpt_job) <= 1:
+            mask[1] = False
+            mask[2] = False
             mask[3] = False
-        if lpt_cap <= 1:
-            mask[4] = False
-            mask[5] = False
         return mask
 
     def _get_obs(self) -> np.ndarray:
